@@ -19,6 +19,7 @@ package disruption
 import (
 	"context"
 	"fmt"
+	core_scheduling "sigs.k8s.io/karpenter/pkg/scheduling"
 
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
@@ -69,7 +70,7 @@ type Candidate struct {
 
 //nolint:gocyclo
 func NewCandidate(ctx context.Context, kubeClient client.Client, recorder events.Recorder, clk clock.Clock, node *state.StateNode, pdbs pdb.Limits,
-	nodePoolMap map[string]*v1.NodePool, nodePoolToInstanceTypesMap map[string]map[string]*cloudprovider.InstanceType, queue *orchestration.Queue, disruptionClass string) (*Candidate, error) {
+	nodePoolMap map[string]*v1.NodePool, nodePoolToInstanceTypesMap map[string]map[string][]*cloudprovider.InstanceType, queue *orchestration.Queue, disruptionClass string) (*Candidate, error) {
 	var err error
 	var pods []*corev1.Pod
 	if err = node.ValidateNodeDisruptable(); err != nil {
@@ -93,7 +94,27 @@ func NewCandidate(ctx context.Context, kubeClient client.Client, recorder events
 		return nil, fmt.Errorf("nodepool %q not found", nodePoolName)
 	}
 	// We only care if instanceType in non-empty consolidation to do price-comparison.
-	instanceType := instanceTypeMap[node.Labels()[corev1.LabelInstanceTypeStable]]
+	instanceTypes := instanceTypeMap[node.Labels()[corev1.LabelInstanceTypeStable]]
+	//instanceType, _ := lo.Find(instanceTypes, func(item *cloudprovider.InstanceType) bool {
+	//	reqs := core_scheduling.NewLabelRequirements(node.Labels())
+	//	return len(item.Offerings.Compatible(reqs)) != 0
+	//})
+	var instanceType *cloudprovider.InstanceType
+	if len(instanceTypes) > 0 {
+		if len(instanceTypes) == 1 {
+			instanceType = instanceTypes[0]
+		} else {
+			reqs := core_scheduling.NewLabelRequirements(node.Labels())
+			if it, ok := lo.Find(instanceTypes, func(item *cloudprovider.InstanceType) bool {
+				return item.Offerings.HasCompatible(reqs)
+			}); !ok {
+				return nil, fmt.Errorf("cannot find instance type of node %s", node.Name())
+			} else {
+				instanceType = it
+			}
+		}
+	}
+
 	if pods, err = node.ValidatePodsDisruptable(ctx, kubeClient, pdbs); err != nil {
 		// If the NodeClaim has a TerminationGracePeriod set and the disruption class is eventual, the node should be
 		// considered a candidate even if there's a pod that will block eviction. Other error types should still cause

@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -898,16 +899,16 @@ var _ = Describe("Pod Eviction Cost", func() {
 var _ = Describe("Candidate Filtering", func() {
 	var nodePool *v1.NodePool
 	var nodePoolMap map[string]*v1.NodePool
-	var nodePoolInstanceTypeMap map[string]map[string]*cloudprovider.InstanceType
+	var nodePoolInstanceTypeMap map[string]map[string][]*cloudprovider.InstanceType
 	var pdbLimits pdb.Limits
 	BeforeEach(func() {
 		nodePool = test.NodePool()
 		nodePoolMap = map[string]*v1.NodePool{
 			nodePool.Name: nodePool,
 		}
-		nodePoolInstanceTypeMap = map[string]map[string]*cloudprovider.InstanceType{
-			nodePool.Name: lo.SliceToMap(cloudProvider.InstanceTypes, func(i *cloudprovider.InstanceType) (string, *cloudprovider.InstanceType) {
-				return i.Name, i
+		nodePoolInstanceTypeMap = map[string]map[string][]*cloudprovider.InstanceType{
+			nodePool.Name: lo.GroupBy(cloudProvider.InstanceTypes, func(i *cloudprovider.InstanceType) string {
+				return i.Name
 			}),
 		}
 		var err error
@@ -2144,6 +2145,112 @@ var _ = Describe("Metrics", func() {
 		ExpectSingletonReconciled(timeoutCtx, disruptionController)
 		// expect that due to timeout zero nodes were tainted in consolidation
 		ExpectTaintedNodeCount(ctx, env.Client, 0)
+	})
+	It("test node label and nodeclaim match instance type offer requirement", func() {
+		const Group = "karpenter.k8s.oracle"
+		LabelInstanceCPU := Group + "/instance-cpu"
+		LabelInstanceMemory := Group + "/instance-memory"
+		v1.WellKnownLabels = v1.WellKnownLabels.Insert(
+			LabelInstanceCPU,
+			LabelInstanceMemory,
+		)
+		offerReq := scheduling.NewRequirements(
+			scheduling.NewRequirement(v1.CapacityTypeLabelKey, corev1.NodeSelectorOpIn, "on-demand"),
+			scheduling.NewRequirement(corev1.LabelTopologyZone, corev1.NodeSelectorOpIn, "US-ASHBURN-AD-1"),
+			scheduling.NewRequirement(LabelInstanceCPU, corev1.NodeSelectorOpIn, strconv.FormatInt(2, 10)),
+			scheduling.NewRequirement(LabelInstanceMemory, corev1.NodeSelectorOpIn, strconv.FormatInt(4*1024, 10)),
+		)
+		offerReq2 := scheduling.NewRequirements(
+			scheduling.NewRequirement(v1.CapacityTypeLabelKey, corev1.NodeSelectorOpIn, "on-demand"),
+			scheduling.NewRequirement(corev1.LabelTopologyZone, corev1.NodeSelectorOpIn, "US-ASHBURN-AD-2"),
+			scheduling.NewRequirement(LabelInstanceCPU, corev1.NodeSelectorOpIn, strconv.FormatInt(2, 10)),
+			scheduling.NewRequirement(LabelInstanceMemory, corev1.NodeSelectorOpIn, strconv.FormatInt(4*1024, 10)),
+		)
+		offerReq3 := scheduling.NewRequirements(
+			scheduling.NewRequirement(v1.CapacityTypeLabelKey, corev1.NodeSelectorOpIn, "on-demand"),
+			scheduling.NewRequirement(corev1.LabelTopologyZone, corev1.NodeSelectorOpIn, "US-ASHBURN-AD-1"),
+			scheduling.NewRequirement(LabelInstanceCPU, corev1.NodeSelectorOpIn, strconv.FormatInt(4, 10)),
+			scheduling.NewRequirement(LabelInstanceMemory, corev1.NodeSelectorOpIn, strconv.FormatInt(4*1024, 10)),
+		)
+		//offerReq.Add(scheduling.NewRequirement(LabelInstanceCPU, corev1.NodeSelectorOpIn, strconv.FormatInt(2, 10)),
+		//	scheduling.NewRequirement(LabelInstanceMemory, corev1.NodeSelectorOpIn, strconv.FormatInt(4*1024, 10)))
+
+		instanceType := &cloudprovider.InstanceType{
+			Name:         "VM.Standard.A1.Flex",
+			Requirements: nil,
+			Offerings: []*cloudprovider.Offering{{
+				Requirements:        offerReq,
+				Price:               0,
+				Available:           true,
+				ReservationCapacity: 0,
+			}, {
+				Requirements:        offerReq2,
+				Price:               0,
+				Available:           true,
+				ReservationCapacity: 0,
+			}},
+			Capacity: nil,
+			Overhead: nil,
+		}
+		instanceType2 := &cloudprovider.InstanceType{
+			Name:         "VM.Standard.A1.Flex",
+			Requirements: nil,
+			Offerings: []*cloudprovider.Offering{{
+				Requirements:        offerReq3,
+				Price:               0,
+				Available:           true,
+				ReservationCapacity: 0,
+			}},
+			Capacity: nil,
+			Overhead: nil,
+		}
+		nodeLabels := map[string]string{
+			"karpenter.k8s.oracle/instance-cpu":        "2",
+			"karpenter.k8s.oracle/instance-memory":     "4096",
+			"karpenter.k8s.oracle/instance-shape-name": "VM.Standard.A1.Flex",
+			"karpenter.k8s.oracle/is-flexible":         "true",
+			"karpenter.sh/capacity-type":               "on-demand",
+			"node.kubernetes.io/instance-type":         "VM.Standard.A1.Flex",
+			"topology.kubernetes.io/region":            "iad",
+			"topology.kubernetes.io/zone":              "US-ASHBURN-AD-1",
+		}
+
+		reqs := scheduling.NewLabelRequirements(nodeLabels)
+		find, _ := lo.Find([]*cloudprovider.InstanceType{instanceType, instanceType2}, func(item *cloudprovider.InstanceType) bool {
+			return item.Offerings.HasCompatible(reqs)
+		})
+		Expect(find).To(Equal(instanceType))
+		req := []v1.NodeSelectorRequirementWithMinValues{
+			{
+				NodeSelectorRequirement: corev1.NodeSelectorRequirement{
+					Key:      LabelInstanceCPU,
+					Operator: corev1.NodeSelectorOpIn,
+					Values:   []string{"2", "8"},
+				},
+			},
+			{
+				NodeSelectorRequirement: corev1.NodeSelectorRequirement{
+					Key:      v1.CapacityTypeLabelKey,
+					Operator: corev1.NodeSelectorOpIn,
+					Values:   []string{"on-demand"},
+				},
+			},
+			{
+				NodeSelectorRequirement: corev1.NodeSelectorRequirement{
+					Key:      corev1.LabelTopologyZone,
+					Operator: corev1.NodeSelectorOpIn,
+					Values:   []string{"US-ASHBURN-AD-1"},
+				},
+			},
+		}
+		nodeClaimRequirements := scheduling.NewNodeSelectorRequirementsWithMinValues(req...)
+		for _, it := range []*cloudprovider.InstanceType{instanceType, instanceType2} {
+			for _, of := range it.Offerings {
+				if nodeClaimRequirements.IsCompatible(of.Requirements, scheduling.AllowUndefinedWellKnownLabels) {
+					Expect(of).To(Equal(instanceType.Offerings[0]))
+				}
+			}
+		}
 	})
 })
 
